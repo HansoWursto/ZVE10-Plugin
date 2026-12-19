@@ -5674,15 +5674,69 @@ static void test_color_cal_falsecolor(void)
     zvp_cal_hw_payload_t out_hlg;
     zvp_cal_build_payload_falsecolor(&linear_base, &zp, true, ZVP_CAL_MON_HLG, &cfg, &out_hlg);
     assert(out_hlg.lut_ch[0][32] >= 2000u && out_hlg.lut_ch[1][32] <= 20u && out_hlg.lut_ch[2][32] <= 20u);
+    /* HLG is BT.2020: luma weights 135/347/30 (sum 512) */
+    for (uint32_t r = 0u; r < 3u; ++r) {
+        assert(s11(out_hlg.mtx_a[0u * 3u + r]) == 135);
+        assert(s11(out_hlg.mtx_a[1u * 3u + r]) == 347);
+        assert(s11(out_hlg.mtx_a[2u * 3u + r]) == 30);
+    }
 
-    /* Bands follow the recorded 10-bit code (camera, 18.12.2026): with the defaults under HLG, code 512
-     * (43 IRE) is green, video white (code 960) is red, a wall at code 291 keeps the grey picture. */
+    /* Skin target in stops: skin=72 IRE +/- 1/3 stop under HLG -> green only at i=12 (code 704, 69.8 IRE) */
+    zvp_cal_falsecolor_cfg_t sk;
+    zvp_cal_falsecolor_defaults(&sk);
+    assert(sk.skin == 0.0);
+    assert(zvp_cal_falsecolor_parse("skin = 72\nskin_tol_stops = 0.33\n", &sk) == 0);
+    assert(sk.skin == 72.0 && sk.skin_tol_stops > 0.33 - 1e-9 && sk.skin_tol_stops < 0.33 + 1e-9);
+    zvp_cal_hw_payload_t out_sk;
+    zvp_cal_build_payload_falsecolor(&linear_base, &zp, true, ZVP_CAL_MON_HLG, &sk, &out_sk);
+    for (uint32_t i = 1u; i < ZVP_CAL_LUT_POINTS; ++i) {
+        bool green = out_sk.lut_ch[0][i] <= 20u && out_sk.lut_ch[1][i] >= 2000u && out_sk.lut_ch[2][i] <= 20u;
+        assert(green == (i == 12u));
+    }
+    zvp_cal_falsecolor_cfg_t sk_bad = sk;
+    assert(zvp_cal_falsecolor_parse("skin=98\n", &sk_bad) == -EINVAL);          /* above near_clip (97) */
+    assert(zvp_cal_falsecolor_parse("skin=72\nskin_tol_stops=0\n", &sk_bad) == -EINVAL);
+
+    /* Glare warning: skin_hot stops above skin turns orange up to near_clip, above the green band */
+    zvp_cal_falsecolor_cfg_t hot;
+    zvp_cal_falsecolor_defaults(&hot);
+    assert(zvp_cal_falsecolor_parse("skin=72\nskin_tol_stops=0.33\nskin_hot=0.85\nnear_clip=92\nclip=98\n", &hot) == 0);
+    assert(hot.skin_hot > 0.85 - 1e-9 && hot.skin_hot < 0.85 + 1e-9);
+    zvp_cal_hw_payload_t out_hot;
+    zvp_cal_build_payload_falsecolor(&linear_base, &zp, true, ZVP_CAL_MON_HLG, &hot, &out_hot);
+    uint32_t hot_first = 0u, hot_last = 0u, hot_n = 0u;
+    for (uint32_t i = 0u; i < ZVP_CAL_LUT_POINTS; ++i) {
+        uint16_t r = out_hot.lut_ch[0][i], g = out_hot.lut_ch[1][i], b = out_hot.lut_ch[2][i];
+        if (r >= 2000u && g >= 900u && g <= 1150u && b <= 20u) {
+            if (hot_n == 0u) hot_first = i;
+            hot_last = i;
+            hot_n++;
+        }
+    }
+    printf("skin_hot orange LUT points: %u..%u\n", hot_first, hot_last);
+    assert(hot_n > 0u && hot_last - hot_first + 1u == hot_n); /* one contiguous band */
+    assert(hot_first > 12u);                                    /* above the green band (12) */
+    assert(out_hot.lut_ch[1][hot_first - 1u] < 2000u || out_hot.lut_ch[0][hot_first - 1u] > 20u); /* not green right below */
+    zvp_cal_falsecolor_cfg_t hot_bad = hot;
+    assert(zvp_cal_falsecolor_parse("skin_hot=0.85\n", &hot_bad) == -EINVAL);                  /* needs skin */
+    hot_bad = sk;
+    assert(zvp_cal_falsecolor_parse("skin=72\nskin_hot=0.2\n", &hot_bad) == -EINVAL);         /* inside skin band */
+    /* off by default: no orange in the skin-only config */
+    for (uint32_t i = 0u; i < ZVP_CAL_LUT_POINTS; ++i) {
+        assert(!(out_sk.lut_ch[0][i] >= 2000u && out_sk.lut_ch[1][i] >= 900u && out_sk.lut_ch[1][i] <= 1150u && out_sk.lut_ch[2][i] <= 20u));
+    }
+
+    /* Bands follow the recorded 10-bit code (camera, 18.12.2026): bright HLG3 forehead at code 761 is green,
+     * glare 0.85 stop above (code 896) orange, a clipped window at code 945 mostly red. */
     zvp_cal_falsecolor_cfg_t rec;
     zvp_cal_falsecolor_defaults(&rec);
+    assert(zvp_cal_falsecolor_parse("below_black=1\nblack=4\nskin=79\nskin_tol_stops=0.4\nskin_hot=0.85\n"
+                                    "near_clip=96\nclip=98\n", &rec) == 0);
     zvp_cal_hw_payload_t out_rec;
     zvp_cal_build_payload_falsecolor(&linear_base, &zp, true, ZVP_CAL_MON_HLG, &rec, &out_rec);
     static const struct { double code; double r, g, b; } k_rec[] = {
-        { 512.0, 0.0, 1.0, 0.0 },   /* 43 IRE: green */
+        { 768.0, 0.0, 1.0, 0.0 },   /* forehead: green */
+        { 896.0, 1.0, 0.5, 0.0 },   /* glare: orange */
         { 960.0, 1.0, 0.0, 0.0 },   /* video white and above: red */
     };
     for (uint32_t n = 0u; n < sizeof(k_rec) / sizeof(k_rec[0]); ++n) {
@@ -5730,11 +5784,23 @@ static void test_color_cal_falsecolor(void)
     assert(ctx.false_color && ctx.monitor_lut == ZVP_CAL_MON_HLG);
     uint16_t cur_mtx[9];
     memcpy(cur_mtx, g_mock_cal_slot0_mtxa, sizeof(cur_mtx));
-    assert(s11(cur_mtx[0]) == 109 && s11(cur_mtx[3]) == 366 && s11(cur_mtx[6]) == 37);
+    assert(s11(cur_mtx[0]) == 135 && s11(cur_mtx[3]) == 347 && s11(cur_mtx[6]) == 30);   /* HLG: BT.2020 luma */
+    assert(!ctx.fc_cfg_bad);
     /* 关闭伪色后恢复为 HLG 监看还原 payload（矩阵不再是纯亮度权重） */
     assert(zvp_color_cal_set_false_color(&ctx, false, true, 1200u) == 0);
     memcpy(cur_mtx, g_mock_cal_slot0_mtxa, sizeof(cur_mtx));
-    assert(!(s11(cur_mtx[0]) == 109 && s11(cur_mtx[3]) == 366 && s11(cur_mtx[6]) == 37));
+    assert(!(s11(cur_mtx[0]) == 135 && s11(cur_mtx[3]) == 347 && s11(cur_mtx[6]) == 30));
+
+    /* Invalid FALSECOLOR.TXT: old thresholds stay, the status line says so */
+    g_mock_fc_sd_text = "clip=120\n";
+    assert(zvp_color_cal_set_false_color(&ctx, true, false, 1250u) == 0);
+    assert(ctx.fc_cfg_bad && ctx.fc_cfg.skin_low == 60.0);
+    assert(strstr(ctx.last_msg, "TXT") != NULL);
+    assert(zvp_color_cal_set_false_color(&ctx, false, false, 1260u) == 0);
+    g_mock_fc_sd_text = "skin_low=60\nskin_high=72\n";
+    assert(zvp_color_cal_set_false_color(&ctx, true, false, 1270u) == 0);
+    assert(!ctx.fc_cfg_bad && strstr(ctx.last_msg, "TXT") == NULL);
+    assert(zvp_color_cal_set_false_color(&ctx, false, true, 1280u) == 0);
 
     /* 再开启并持久化，重建 ctx（模拟重启后硬件恢复出厂槽位）验证 cal.cfg 恢复伪色开关 */
     assert(zvp_color_cal_set_false_color(&ctx, true, true, 1300u) == 0);
